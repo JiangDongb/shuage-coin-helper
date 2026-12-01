@@ -1981,7 +1981,7 @@ class SwipeMixin:
             self.log("%s 检测到直播间画面，已按返回键退出" % serial)
         elif state == "ad":
             if close_pos:
-                code, _, _ = self._hi_tap(serial, close_pos[0], close_pos[1])
+                code, _ = self._hi_tap(serial, close_pos[0], close_pos[1])
                 if code:
                     self.log("%s 界面纠正[广告弹窗] 已点击关闭按钮 %s" % (serial, close_pos))
                 else:
@@ -2162,7 +2162,7 @@ class SwipeMixin:
             time.sleep(6)
             w, h = self.screen_sizes.get(serial) or self._read_screen_size(serial)
             x, y = int(w * px), int(h * py)
-            code, _, err = self._hi_tap(serial, x, y)
+            code, err = self._hi_tap(serial, x, y)
             if code:
                 self.log("%s ✅ %s 已点击签到按钮 (%d,%d)" % (serial, name, x, y))
             else:
@@ -2335,7 +2335,7 @@ class SwipeMixin:
             return
         w, h = self.screen_sizes.get(serial, (1080, 2400))
         x, y = int(w * coord[0]), int(h * coord[1])
-        code, _, _ = self._hi_tap(serial, x, y)
+        code, _ = self._hi_tap(serial, x, y)
         if code:
             self.log("%s 🎁 已点击宝箱 (%d,%d)" % (serial, x, y))
             # 宝箱弹窗可能挡住视频，2 秒后按返回关掉再继续
@@ -2359,6 +2359,7 @@ class SwipeMixin:
 
         self._enable_stayon(serial)
         self.last_box_click[serial] = time.time()
+        next_swipe_at = 0.0  # 立即开始第一次滑动
 
         try:
             while not self.stop_event.is_set():
@@ -2391,7 +2392,8 @@ class SwipeMixin:
                 self._maybe_click_box(serial)
                 self._image_tasks(serial)
 
-                if self.var_swipe.get():
+                # 滑动：仅在滑动间隔到达时执行（与巡检节拍解耦，保证「检查间隔」独立生效）
+                if self.var_swipe.get() and time.time() >= next_swipe_at:
                     direction = "down" if random.randint(1, 100) <= self.var_prob.get() else "up"
                     if self._swipe(serial, direction):
                         self._swipe_fail_count[serial] = 0
@@ -2406,12 +2408,15 @@ class SwipeMixin:
                         if self._swipe_fail_count[serial] >= SWIPE_FAIL_SPEAK_THRESHOLD:
                             self._swipe_fail_count[serial] = 0
                             self.root.after(0, lambda s=serial: self._speak_event(s, "刷视频异常"))
-                    wait = random.uniform(tmin, tmax)  # 每台独立随机节奏
-                else:
-                    wait = 10  # 纯任务模式：每 10 秒巡检一次宝箱/图像任务
+                    next_swipe_at = time.time() + random.uniform(tmin, tmax)
 
-                self.set_status("运行中… %s 下次检查 %.1f 秒后" % (serial, wait))
-                end_t = time.time() + wait
+                # 巡检节拍固定 2 秒：宝箱/图像/防息屏/界面纠正各自内部有 gate，
+                # 「检查间隔」改 5/15/30 都能按时触发，滑动节奏也不受影响。
+                if self.var_img.get():
+                    self.set_status("运行中… %s 检查间隔 %.0f 秒" % (serial, self.var_img_interval.get()))
+                else:
+                    self.set_status("运行中… %s" % serial)
+                end_t = time.time() + 2.0
                 while time.time() < end_t and not self.stop_event.is_set():
                     time.sleep(0.2)
         except Exception as e:
