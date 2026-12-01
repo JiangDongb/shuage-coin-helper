@@ -13,6 +13,7 @@
 
 import random
 import re
+import time
 
 from adb_utils import run_adb
 
@@ -51,8 +52,8 @@ class HumanInputMixin:
 
     # ---------------------------------------------------------------- 状态
     def _hi_state(self, serial):
-        st = self.__dict__.setdefault("_hi_state", {})
-        return st.setdefault(serial, {
+        states = self.__dict__.setdefault("_hi_states", {})
+        return states.setdefault(serial, {
             "root": None,        # None=未探测 / True / False
             "touch": None,       # 触摸设备参数 dict 或 None（None 也代表已探测但未识别）
             "tracking": 0,       # 递增的 tracking id
@@ -66,26 +67,55 @@ class HumanInputMixin:
 
     # ------------------------------------------------------------- 探测
     def _hi_detect_root(self, serial):
-        """探测该设备能否通过 su 拿到 root。结果缓存。"""
+        """探测该设备能否通过 su 拿到 root。
+
+        成功永久缓存；失败只缓存 20 秒（过期允许重试），并在失败后做约 10 秒的重试，
+        避免刚好撞上 adb tcpip 重启 adbd 的瞬时窗口被误判成「无 root」。
+        """
         st = self._hi_state(serial)
-        if st["root"] is not None:
-            return st["root"]
+        if st.get("root") is True:
+            return True
+        fail_ts = st.get("root_fail_ts")
+        if fail_ts is not None and (time.time() - fail_ts) < 20:
+            return False
         root = False
-        code, out, _ = run_adb("-s", serial, "shell", "id", timeout=15)
-        if code == 0 and re.search(r"uid=0", out):
-            root = True
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if self._hi_probe_root(serial):
+                root = True
+                break
+            time.sleep(1.0)
+        if root:
+            st["root"] = True
+            st.pop("root_fail_ts", None)
         else:
-            for probe in ("su -c id", "su 0 id", "su -c 'id'"):
-                code, out, _ = run_adb("-s", serial, "shell", probe, timeout=15)
-                if code == 0 and re.search(r"uid=0", out):
-                    root = True
-                    break
-        st["root"] = root
+            st["root"] = False
+            st["root_fail_ts"] = time.time()
         self._hi_log(serial, "root 探测: %s" % ("可用(su/KSU)" if root else "不可用，回退 input"))
         return root
 
+    def _hi_probe_root(self, serial):
+        """单次 root 探测：adb shell 本身已是 root，或 su 能提权，都算可用。"""
+        code, out, _ = run_adb("-s", serial, "shell", "id", timeout=8)
+        if code == 0 and re.search(r"uid=0", out):
+            return True
+        for probe in ("su -c id", "su 0 id", "su -c 'id'"):
+            code, out, _ = run_adb("-s", serial, "shell", probe, timeout=8)
+            if code == 0 and re.search(r"uid=0", out):
+                return True
+        return False
+
+    _ABS_RE = re.compile(
+        r"(ABS[A-Z0-9_]*)\s*:\s*value\s+(-?\d+),\s*min\s+(-?\d+),\s*max\s+(-?\d+)")
+
     def _parse_getevent(self, out):
-        """解析 `getevent -pl` 输出，挑出最像触摸屏的设备。"""
+        """解析 `getevent -pl` 输出，挑出最像触摸屏的设备。
+
+        getevent 的写法：首行形如 `ABS (0003): ABS_X : value 0, min 0, max 17280`，
+        续行只有 `ABS_Y : value 0, min 0, max ...`（没有 `ABS (0003):` 前缀）。
+        所以不能按「冒号前半段 = 编码」来切（续行会丢编码），必须在每行里用正则
+        找出所有 `ABSxxx : value .., min .., max ..`。
+        """
         devices = []
         cur = None
         for line in out.splitlines():
@@ -100,14 +130,10 @@ class HumanInputMixin:
                 continue
             if s.startswith("name:"):
                 cur["name"] = s.split(":", 1)[1].strip().strip('"')
-            elif s.startswith("ABS"):
-                # 形如：ABS (0003): ABS_MT_POSITION_X : value 0, min 0, max 1079, ...
-                body = s.split(":", 1)[1] if ":" in s else s
-                m = re.match(
-                    r"([A-Z0-9_]+)\s*:\s*value\s+(-?\d+),\s*min\s+(-?\d+),\s*max\s+(-?\d+)", body)
-                if m:
-                    cur["abs"][m.group(1)] = (int(m.group(2)), int(m.group(3)), int(m.group(4)))
-            elif "INPUT_PROP_DIRECT" in s:
+                continue
+            for am in self._ABS_RE.finditer(s):
+                cur["abs"][am.group(1)] = (int(am.group(2)), int(am.group(3)), int(am.group(4)))
+            if "INPUT_PROP_DIRECT" in s:
                 cur["direct"] = True
         if cur:
             devices.append(cur)
@@ -147,20 +173,34 @@ class HumanInputMixin:
         }
 
     def _hi_detect_touch(self, serial):
-        """探测触摸屏 evdev 设备与参数。结果缓存。"""
+        """探测触摸屏 evdev 设备与参数。
+
+        成功缓存；失败只缓存 20 秒（过期重试），并做约 6 秒重试，避开 adbd 重启窗口。
+        """
         st = self._hi_state(serial)
-        if st["touch"] is not None:
+        if st.get("touch") is not None:
             return st["touch"]
+        fail_ts = st.get("touch_fail_ts")
+        if fail_ts is not None and (time.time() - fail_ts) < 20:
+            return None
         dev = None
-        code, out, _ = run_adb("-s", serial, "shell", "getevent -pl", timeout=20)
-        if code == 0 and out:
-            dev = self._parse_getevent(out)
-        st["touch"] = dev
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            code, out, _ = run_adb("-s", serial, "shell", "getevent -pl", timeout=10)
+            if code == 0 and out:
+                dev = self._parse_getevent(out)
+                if dev:
+                    break
+            time.sleep(1.0)
         if dev:
+            st["touch"] = dev
+            st.pop("touch_fail_ts", None)
             self._hi_log(serial, "触摸设备: %s (协议%s, X %d-%d, Y %d-%d)" % (
                 dev["path"], "B" if dev.get("proto_b") else "A",
                 dev["x"][0], dev["x"][1], dev["y"][0], dev["y"][1]))
         else:
+            st["touch"] = None
+            st["touch_fail_ts"] = time.time()
             self._hi_log(serial, "未识别触摸屏设备，回退 input")
         return dev
 
@@ -170,6 +210,21 @@ class HumanInputMixin:
             return False
         dev = self._hi_detect_touch(serial)
         return bool(dev and dev.get("proto_b"))
+
+    def _hi_report_backend(self, serial):
+        """后台探测并记录该设备的注入后端，让用户一眼看到是否用上了 root shell。
+        探测在 daemon 线程里做，不阻塞 UI；结果缓存，首次注入时直接复用。"""
+        import threading
+
+        def _run():
+            try:
+                if self._hi_use_sendevent(serial):
+                    self._hi_log(serial, "注入后端: root + sendevent（内核级，已启用）")
+                else:
+                    self._hi_log(serial, "注入后端: input（未检测到可用 root/触摸设备，回退）")
+            except Exception:
+                pass
+        threading.Thread(target=_run, daemon=True).start()
 
     # ------------------------------------------------------------- 工具
     def _hi_jitter(self, sigma, cap):

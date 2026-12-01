@@ -548,6 +548,7 @@ class SwipeMixin:
         is_new = name is None
         meta = {} if is_new else dict(self.coords["templates"].get(name) or {})
         cur_img = "" if is_new else self._tpl_path(meta)
+        chosen = {"path": image_path or cur_img}   # 模板图片路径（更换图片会改写；偏移点选也用同一份）
         win = tk.Toplevel(self.root)
         win.title(("新增模板" if is_new else "编辑模板：%s" % name) + " — " + APP_VERSION)
         win.transient(self.root)
@@ -720,6 +721,9 @@ class SwipeMixin:
         var_dy = tk.StringVar(value=str(dy0))
         ttk.Spinbox(frm_off, from_=-100, to=100, increment=1, width=5,
                     textvariable=var_dy).pack(side="left", padx=(2, 0))
+        ttk.Button(frm_off, text="🎯 图中选偏移", width=12,
+                   command=lambda: self._pick_offset_on_image(
+                       chosen["path"], var_dx, var_dy, parent=win)).pack(side="left", padx=(8, 0))
         ttk.Label(frm, text="相对模板宽高 %，0,0=模板中心", foreground="#888",
                   wraplength=170, justify="left").grid(row=row, column=2, sticky="w")
         row += 1
@@ -740,7 +744,6 @@ class SwipeMixin:
 
         # 模板图片区（路径过长自动换行，右侧提示独立列完整可见，不超出窗口）
         ttk.Label(frm, text="模板图片").grid(row=row, column=0, sticky="ne", pady=3)
-        chosen = {"path": image_path or cur_img}
         lbl_img = ttk.Label(frm, text=chosen["path"], wraplength=250,
                             justify="left", anchor="w", foreground="#06c")
         lbl_img.grid(row=row, column=1, sticky="we", padx=6)
@@ -768,7 +771,8 @@ class SwipeMixin:
                        var_name=var_name, var_pkg=var_pkg, var_kind=var_kind, var_thr=var_thr,
                        var_dir=var_dir, var_dx=var_dx, var_dy=var_dy,
                        var_op=var_op, var_opx=var_opx, var_opy=var_opy, var_note=var_note,
-                       var_bind=var_bind, var_region=var_region, var_wait=var_wait)
+                       var_bind=var_bind, var_region=var_region, var_wait=var_wait,
+                        var_fast=var_fast)
                    ).pack(side="left", padx=(0, 10))
         ttk.Button(frm_btn, text="取消", width=12, command=win.destroy).pack(side="left", padx=(10, 0))
         row += 1
@@ -786,7 +790,7 @@ class SwipeMixin:
     def _save_template_from_editor(self, win, old_name, is_new, chosen_img,
                                    var_name, var_pkg, var_kind, var_thr, var_dir,
                                    var_dx, var_dy, var_op, var_opx, var_opy, var_note,
-                                   var_bind, var_region, var_wait=None):
+                                   var_bind, var_region, var_wait=None, var_fast=None):
         """从编辑窗口保存模板：写图片 + 更新统一 配置.json（缺省字段不写，兼容旧配置）"""
         name = (var_name.get() or "").strip()
         if not name:
@@ -910,7 +914,7 @@ class SwipeMixin:
             wt = max(3, min(120, wt))
             if wt != WAIT_DISAPPEAR_TIMEOUT:
                 meta["wait_timeout"] = wt
-        if kind == "task" and var_fast.get():
+        if kind == "task" and var_fast is not None and var_fast.get():
             # 「出现即点」加速：只有开启才写字段，旧配置无感
             meta["fast"] = True
         note = (var_note.get() or "").strip()
@@ -959,6 +963,58 @@ class SwipeMixin:
             return cv2.imdecode(np.fromfile(path, dtype=np.uint8), cv2.IMREAD_COLOR)
         except Exception:
             return None
+
+    def _pick_offset_on_image(self, img_path, var_dx, var_dy, parent=None):
+        """弹窗显示模板图，点一下选择「点击偏移」（相对模板中心，单位 = 相对宽高的 %）。
+
+        与手动填 X/Y 完全等价，只是提供鼠标点选；红色十字为模板中心 (0,0)。
+        点击后把换算结果回填到编辑器的 X/Y 输入框，保存时照常写入 click_offset。
+        """
+        if not img_path or not os.path.isfile(img_path):
+            messagebox.showwarning("提示", "请先选择/采集模板图片", parent=parent or self.root)
+            return
+        try:
+            from PIL import Image, ImageTk
+            pil = Image.open(img_path)
+            if pil.mode not in ("RGB", "RGBA"):
+                pil = pil.convert("RGBA")
+        except Exception as e:
+            messagebox.showerror("错误", "读不到模板图片: %s" % e, parent=parent or self.root)
+            return
+        tw, th = pil.size
+        if not tw or not th:
+            messagebox.showwarning("提示", "模板图片尺寸异常", parent=parent or self.root)
+            return
+        max_w, max_h = 560, 560
+        scale = min(1.0, float(max_w) / tw, float(max_h) / th)
+        dw, dh = max(1, int(round(tw * scale))), max(1, int(round(th * scale)))
+        win = tk.Toplevel(parent or self.root)
+        win.title("在模板图上点选点击偏移")
+        win.transient(parent or self.root)
+        win.grab_set()
+        photo = ImageTk.PhotoImage(pil.resize((dw, dh)))
+        cv = tk.Canvas(win, width=dw, height=dh, highlightthickness=1,
+                       highlightbackground="#999", cursor="crosshair")
+        cv.pack(padx=8, pady=8)
+        cv.create_image(0, 0, anchor="nw", image=photo)
+        cv.image = photo  # 保持引用，避免照片被回收
+        # 中心十字（0,0 = 模板中心）
+        ccx, ccy = dw / 2.0, dh / 2.0
+        cv.create_line(ccx - 12, ccy, ccx + 12, ccy, fill="#ff3366", width=2)
+        cv.create_line(ccx, ccy - 12, ccx, ccy + 12, fill="#ff3366", width=2)
+        ttk.Label(win, text="点击图片上想点的位置：红色十字=模板中心(0,0)，X/Y 为相对宽高 %（自动换算回填）",
+                  foreground="#666", wraplength=max(280, dw)).pack(padx=8, pady=(0, 6))
+
+        def on_click(event):
+            ox = event.x / scale if scale else event.x
+            oy = event.y / scale if scale else event.y
+            pct_x = (ox - tw / 2.0) / tw * 100.0
+            pct_y = (oy - th / 2.0) / th * 100.0
+            var_dx.set(str(int(round(pct_x))))
+            var_dy.set(str(int(round(pct_y))))
+            win.destroy()
+
+        cv.bind("<Button-1>", on_click)
 
     def _load_tpl(self, meta):
         """读取模板图（带缓存）：同一模板在每轮巡检里被反复匹配，不再反复读盘+解码。

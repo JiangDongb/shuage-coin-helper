@@ -26,6 +26,27 @@ def _adb_ready():
     return bool(ADB_PATH) and os.path.isfile(ADB_PATH)
 
 
+def _adb_env():
+    """给 adb 子进程一个专用 TEMP/TMP（程序目录下的 .adb_tmp）。
+
+    adb 的 daemon 固定往 %TEMP%\\adb.log 写日志；若该文件曾被受限令牌/沙箱用错误 ACL
+    创建过，正常用户进程会 `cannot open ...adb.log: Permission denied`，daemon 直接
+    启动失败（表现为「adb 执行失败 / 检测不到设备」）。把 adb 的临时目录指到应用自建
+    目录后，日志落在自己地盘，不再受系统临时目录权限状态影响。
+    构建失败时返回 None，让 subprocess 走默认环境（尽量不影响其它场景）。
+    """
+    try:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        d = os.path.join(base, ".adb_tmp")
+        os.makedirs(d, exist_ok=True)
+        env = os.environ.copy()
+        env["TEMP"] = d
+        env["TMP"] = d
+        return env
+    except Exception:
+        return None
+
+
 def run_adb(*args, timeout=15):
     """调用 adb 命令。subprocess 二进制模式 + decode('utf-8')，避免 GBK 编码错误"""
     if not _adb_ready():
@@ -38,6 +59,7 @@ def run_adb(*args, timeout=15):
             stderr=subprocess.PIPE,
             timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW,
+            env=_adb_env(),
         )
         out = result.stdout.decode("utf-8", errors="replace")
         err = result.stderr.decode("utf-8", errors="replace")
@@ -57,6 +79,7 @@ def run_adb_binary(*args, timeout=25):
             stderr=subprocess.PIPE,
             timeout=timeout,
             creationflags=subprocess.CREATE_NO_WINDOW,
+            env=_adb_env(),
         )
         return result.returncode, result.stdout, result.stderr.decode("utf-8", errors="replace")
     except Exception as e:

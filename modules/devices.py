@@ -69,6 +69,7 @@ class DevicesMixin:
 
                 for d in devices:
                     self._add_device_row(d, checked=prev_checked.get(d, True))
+                    self._hi_report_backend(d)
                 self._sync_select_all_state()
                 self.log("检测到 %d 台设备: %s" % (len(devices), ", ".join(devices)))
             except Exception as e:
@@ -176,6 +177,18 @@ class DevicesMixin:
 
     def _auto_detect_loop(self):
         """自动检测主循环（daemon 线程）：探测失败/异常时静默跳过，不阻塞、不弹框。"""
+        # 先预热 adb server：Windows 上冷启动（启动 daemon + USB 枚举）实测约 5 秒，
+        # 若直接进入 5 秒轮询，客户端会在 daemon 启动中途超时被杀，打断 daemon 启动、
+        # 留下僵尸端口，之后一直报「adb 执行失败」。这里先给足 60 秒把 daemon 拉起来。
+        try:
+            self.log("正在启动 adb 服务（首次约需 5 秒）…")
+            code, out, err = run_adb("start-server", timeout=60)
+            if code == 0:
+                self.log("adb 服务已就绪")
+            else:
+                self.log_warning("adb 服务启动异常: %s" % (err or out or "未知"))
+        except Exception as e:
+            self.log_warning("adb 服务预热异常: %s" % e)
         while True:
             try:
                 self._auto_detect_once()
@@ -186,7 +199,7 @@ class DevicesMixin:
     def _auto_detect_once(self):
         """单次自动探测：仅当正常设备集合发生变化才回主线程刷新列表并播报。
         运行中不重建列表（避免破坏正在刷的线程对 device_widgets 的引用），停止后自动补刷。"""
-        state_map, devices = self._list_devices(timeout=5)
+        state_map, devices = self._list_devices(timeout=20)
         if state_map is None:
             return
         sig = set(devices)

@@ -26,6 +26,7 @@ models/
 templates/
 logs/
 *.log
+screenshot_tmp.png
 
 # ---------------- 官网私有资源（部署脚本、赞助二维码、访问统计） ----------------
 website/
@@ -36,3 +37,6 @@ website/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ---------------- adb 运行期临时目录（adb.log 等） ----------------
+.adb_tmp/
