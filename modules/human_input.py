@@ -21,9 +21,10 @@ from adb_utils import run_adb
 CLICK_JITTER_SIGMA = 2.5      # 点击高斯偏移 σ（像素）
 CLICK_JITTER_MAX = 8          # 点击偏移上限（像素，越界截断）
 TAP_DWELL_MIN = 45            # 点击按压停留时间下限(ms)
-TAP_DWELL_MAX = 140           # 点击按压停留时间上限(ms)
-REACT_DELAY_MIN = 120         # 动作前人类反应延迟下限(ms)
-REACT_DELAY_MAX = 520         # 动作前人类反应延迟上限(ms)
+TAP_DWELL_MAX = 100           # 点击按压停留时间上限(ms)
+TAP_TOTAL_MIN = 160           # 拟人点击总时长下限(ms)：动作前延迟 + adb 往返 + 按压停留
+TAP_TOTAL_MAX = 280           # 拟人点击总时长上限(ms)
+ADB_RTT_EST_MS = 60           # adb 一次往返估计(ms)，从总时长里扣除（USB 约 40~90）
 SWIPE_POINTS_MIN = 18         # 滑动采样点下限
 SWIPE_POINTS_MAX = 42         # 滑动采样点上限
 PRESSURE_BASE = 200           # 基础压力值（按设备 ABS_MT_PRESSURE 范围夹取）
@@ -253,13 +254,15 @@ class HumanInputMixin:
         return st["tracking"]
 
     # ------------------------------------------------------------- 事件序列
-    def _hi_tap_sendevent(self, serial, st, dev, x, y):
+    def _hi_tap_sendevent(self, serial, st, dev, x, y, dwell_ms=None):
         w, h = self.screen_sizes.get(serial, (1080, 2400))
         dx = dev["x"][0] + (x / max(1, w)) * (dev["x"][1] - dev["x"][0])
         dy = dev["y"][0] + (y / max(1, h)) * (dev["y"][1] - dev["y"][0])
         dx, dy = int(round(dx)), int(round(dy))
         tid = self._hi_next_tid(st)
-        dwell = random.uniform(TAP_DWELL_MIN, TAP_DWELL_MAX) / 1000.0
+        if dwell_ms is None:
+            dwell_ms = random.uniform(TAP_DWELL_MIN, TAP_DWELL_MAX)
+        dwell = dwell_ms / 1000.0
         P = dev["path"]
         c = []
         # 按下
@@ -343,21 +346,23 @@ class HumanInputMixin:
         return "; ".join(c)
 
     # ------------------------------------------------------------- 对外接口
-    def _hi_react_delay(self):
-        """动作前的人类反应延迟（秒）。"""
-        time_sec = random.uniform(REACT_DELAY_MIN, REACT_DELAY_MAX) / 1000.0
-        import time as _t
-        _t.sleep(time_sec)
-
     def _hi_tap(self, serial, x, y):
-        """人类化点击：目标 + 高斯偏移 + 反应延迟 + 按压停留。返回 (ok, err)。"""
-        self._hi_react_delay()
+        """人类化点击：目标 + 高斯偏移 + 拟真总时长(160~280ms) + 按压停留。返回 (ok, err)。
+
+        拟人总时长 = 动作前延迟 + adb 往返 + 按压停留；先随机定下总时长与按压停留，
+        再从总时长里扣掉「按压停留 + adb 往返估计」得到动作前延迟，保证整体不超目标区间。
+        """
+        total_ms = random.uniform(TAP_TOTAL_MIN, TAP_TOTAL_MAX)   # 160~280
+        dwell_ms = random.uniform(TAP_DWELL_MIN, TAP_DWELL_MAX)    # 45~100
+        pre_ms = max(0.0, total_ms - dwell_ms - ADB_RTT_EST_MS)
+        if pre_ms > 0:
+            time.sleep(pre_ms / 1000.0)
         jx = int(round(self._hi_jitter(CLICK_JITTER_SIGMA, CLICK_JITTER_MAX)))
         jy = int(round(self._hi_jitter(CLICK_JITTER_SIGMA, CLICK_JITTER_MAX)))
         tx, ty = int(x) + jx, int(y) + jy
         if self._hi_use_sendevent(serial):
             st = self._hi_state(serial)
-            cmds = self._hi_tap_sendevent(serial, st, st["touch"], tx, ty)
+            cmds = self._hi_tap_sendevent(serial, st, st["touch"], tx, ty, dwell_ms=dwell_ms)
             ok, err = self._hi_exec(serial, cmds)
             if ok:
                 return True, ""
