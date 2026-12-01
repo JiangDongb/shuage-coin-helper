@@ -24,12 +24,13 @@ from scrcpy import SCRCPY_EXE
 from logger import LoggerMixin
 from app_config import ConfigMixin
 from devices import DevicesMixin
+from human_input import HumanInputMixin
 from swipe import SwipeMixin
 from voice_config import VoiceConfigMixin
 from speech import SpeechMixin
 from scrcpy import ScrcpyMixin
 from ui import UiMixin
-class VideoSwiperApp(LoggerMixin, ConfigMixin, DevicesMixin, SwipeMixin, VoiceConfigMixin, SpeechMixin, ScrcpyMixin, UiMixin):
+class VideoSwiperApp(LoggerMixin, ConfigMixin, DevicesMixin, HumanInputMixin, SwipeMixin, VoiceConfigMixin, SpeechMixin, ScrcpyMixin, UiMixin):
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("爽哥刷金币助手·多设备版 (scrcpy + adb) " + APP_VERSION)

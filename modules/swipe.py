@@ -127,7 +127,7 @@ class SwipeMixin:
         for i in range(2):
             if self.stop_event.is_set():
                 return False
-            run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)  # 返回键
+            self._hi_key(serial, 4)  # 返回键
             self.log("%s 已按返回键尝试关闭弹窗 (%d/2)" % (serial, i + 1))
             time.sleep(1.5)
             fg = self._get_foreground(serial)
@@ -202,19 +202,33 @@ class SwipeMixin:
     def _enable_stayon(self, serial):
         if not self.var_stayon.get():
             return
-        code, out, _ = run_adb("-s", serial, "shell", "settings get system screen_off_timeout")
-        if code == 0 and out.isdigit():
-            self.saved_timeouts[serial] = int(out)
-        run_adb("-s", serial, "shell", "settings put system screen_off_timeout 1800000")
-        run_adb("-s", serial, "shell", "input keyevent 224")  # 唤醒
+        # 优先 svc power stayon（仅充电时保持亮屏，不写持久设置，规避风控对 screen_off_timeout 改动的检测）
+        code, out, _ = run_adb("-s", serial, "shell",
+                               "dumpsys battery | grep -E 'AC powered|USB powered'")
+        plugged = (code == 0 and "true" in out)
+        if plugged:
+            run_adb("-s", serial, "shell", "svc power stayon true")
+            self.saved_timeouts[serial] = -1   # 哨兵：标记使用 stayon，停止时 svc power stayon false 还原
+            self.log("%s 防息屏已开启（svc power stayon true，仅充电保持亮屏，不改持久设置）" % serial)
+        else:
+            code, out, _ = run_adb("-s", serial, "shell", "settings get system screen_off_timeout")
+            if code == 0 and out.isdigit():
+                self.saved_timeouts[serial] = int(out)
+            run_adb("-s", serial, "shell", "settings put system screen_off_timeout 1800000")
+            self.log("%s 防息屏已开启（30 分钟内不息屏，停止后自动还原）" % serial)
+        self._hi_key(serial, 224)  # 唤醒
         self.last_wake[serial] = time.time()
-        self.log("%s 防息屏已开启（30 分钟内不息屏，停止后自动还原）" % serial)
 
     def _disable_stayon(self, serial):
         if serial in self.saved_timeouts:
-            run_adb("-s", serial, "shell",
-                    "settings put system screen_off_timeout %d" % self.saved_timeouts[serial])
-            self.log("%s 息屏时间已还原" % serial)
+            if self.saved_timeouts[serial] == -1:
+                run_adb("-s", serial, "shell", "svc power stayon false")
+                self.log("%s 防息屏已关闭（svc power stayon false）" % serial)
+            else:
+                run_adb("-s", serial, "shell",
+                        "settings put system screen_off_timeout %d" % self.saved_timeouts[serial])
+                self.log("%s 息屏时间已还原" % serial)
+            self.saved_timeouts.pop(serial, None)
         self.last_wake.pop(serial, None)
 
     def _keep_awake(self, serial):
@@ -222,7 +236,7 @@ class SwipeMixin:
         if not self.var_stayon.get():
             return
         if time.time() - self.last_wake.get(serial, 0) > 600:
-            run_adb("-s", serial, "shell", "input keyevent 224")
+            self._hi_key(serial, 224)
             self.last_wake[serial] = time.time()
 
     def capture_coords(self):
@@ -1208,7 +1222,7 @@ class SwipeMixin:
         """滑块验证码自动处理：命中「滑块缺口」+「滑块按钮」模板后计算水平位移并模拟拖拽。
 
         思路：缺口模板中心 X 与按钮模板中心 X 的差值即需拖动距离；从按钮位置起，
-        用两段 input swipe（先快 70%、后慢 30%）模拟人手拖拽；滑完重截屏复检，
+        用两段拟人滑动（先快 70%、后慢 30%）模拟人手拖拽；滑完重截屏复检，
         仍命中则重试（最多 SLIDER_MAX_TRY 次，每次带随机微调），全部失败降级为
         「暂停设备提醒人工」与 captcha 一致。返回 True=已处理本轮（命中或已暂停），
         False=未命中滑块模板，交后续逻辑处理。
@@ -1264,13 +1278,9 @@ class SwipeMixin:
             end_x = start_x + final_dx
             end_y = bcy + dy
             # 第一段：快拖 70%（短时），第二段：慢拖 30%（长时）贴近缺口
-            run_adb("-s", serial, "shell",
-                    "input swipe %d %d %d %d %d" % (start_x, start_y, mid_x, bcy, 180),
-                    timeout=15)
+            self._hi_swipe_points(serial, start_x, start_y, mid_x, bcy, 180)
             time.sleep(0.06)
-            run_adb("-s", serial, "shell",
-                    "input swipe %d %d %d %d %d" % (mid_x, bcy, end_x, end_y, 420),
-                    timeout=15)
+            self._hi_swipe_points(serial, mid_x, bcy, end_x, end_y, 420)
             time.sleep(1.6)
             # 复检：缺口/按钮任一仍命中说明未通过
             code, img2, _ = screencap_bgr(serial, timeout=25)
@@ -1446,7 +1456,7 @@ class SwipeMixin:
             threshold = meta.get("threshold", MATCH_THRESHOLD)  # 每模板可单独调阈值（缺省用全局 0.80）
             if maxv < threshold:
                 continue
-            run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+            self._hi_key(serial, 4)
             self.log("%s 检测到直播间画面「%s」（置信度 %.0f%%），已按返回键退出"
                      % (serial, name, maxv * 100))
             self.img_cooldown[(serial, name)] = now
@@ -1469,7 +1479,7 @@ class SwipeMixin:
             threshold = meta.get("threshold", MATCH_THRESHOLD)  # 每模板可单独调阈值（缺省用全局 0.80）
             if maxv < threshold:
                 continue
-            run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+            self._hi_key(serial, 4)
             self.log("%s 等待的「%s」已出现（置信度 %.0f%%），已按一次返回键"
                      % (serial, name, maxv * 100))
             self.img_cooldown[(serial, name)] = now
@@ -1561,23 +1571,20 @@ class SwipeMixin:
         for _reg, _y, kind, name, act, maxv, where in pending:
             self.img_cooldown[(serial, name)] = now
             if kind == "wait_disappear":
-                code, _, _ = run_adb("-s", serial, "shell",
-                                     "input tap %d %d" % act, timeout=15)
+                self._hi_tap(serial, act[0], act[1])
                 self.log("%s 🖼 「%s」已消失，已点击原位置 %s"
                          % (serial, name, act))
             elif kind == "wait_appear" and act is None:
                 # op == "back"：出现即按返回键
-                run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+                self._hi_key(serial, 4)
                 self.log("%s 🖼 等待的「%s」已出现（%.0f%%），已按返回键"
                          % (serial, name, maxv * 100))
             elif kind == "wait_appear":
-                code, _, _ = run_adb("-s", serial, "shell",
-                                     "input tap %d %d" % act, timeout=15)
+                self._hi_tap(serial, act[0], act[1])
                 self.log("%s 🖼 等待的「%s」已出现（置信度 %.0f%%），已点击%s"
                          % (serial, name, maxv * 100, where))
             else:  # task
-                code, _, _ = run_adb("-s", serial, "shell",
-                                     "input tap %d %d" % act, timeout=15)
+                self._hi_tap(serial, act[0], act[1])
                 self.log("%s 🖼 匹配到「%s」置信度 %.0f%%，已点击 (%d,%d)"
                          % (serial, name, maxv * 100, act[0], act[1]))
 
@@ -1653,7 +1660,7 @@ class SwipeMixin:
                 self.log("%s 「%s」已消失，但没有记录到原位置，跳过点击" % (serial, name))
                 return False
             x, y = int(pos[0]), int(pos[1])
-            run_adb("-s", serial, "shell", "input tap %d %d" % (x, y), timeout=15)
+            self._hi_tap(serial, x, y)
             self.disappear_pos.pop((serial, name), None)
             self.img_cooldown[(serial, name)] = time.time()
             self.log("%s 🖼 「%s」已消失（盯了 %.1f 秒 / %d 帧，每帧约 %.1f 秒），已点击原位置 (%d,%d)"
@@ -1845,7 +1852,7 @@ class SwipeMixin:
         由界面纠正 other_app 分支调用（仅当开启了清理后台任务），完成后由上层拉起目标应用。
         """
         self.log("%s 清理其他应用 %s：按返回键退出…" % (serial, fg_pkg))
-        run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+        self._hi_key(serial, 4)
         time.sleep(0.8)
         cur = self._get_foreground(serial)
         if cur is not None and cur == fg_pkg and cur not in LAUNCHER_PKGS:
@@ -1914,22 +1921,21 @@ class SwipeMixin:
                     self.root.after(0, lambda: w["state"].config(text="运行中", foreground="green"))
             return True
         if state == "live":
-            run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+            self._hi_key(serial, 4)
             self.log("%s 检测到直播间画面，已按返回键退出" % serial)
         elif state == "ad":
             if close_pos:
-                code, _, _ = run_adb("-s", serial, "shell",
-                                     "input tap %d %d" % close_pos, timeout=15)
-                if code == 0:
+                code, _, _ = self._hi_tap(serial, close_pos[0], close_pos[1])
+                if code:
                     self.log("%s 界面纠正[广告弹窗] 已点击关闭按钮 %s" % (serial, close_pos))
                 else:
-                    run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+                    self._hi_key(serial, 4)
                     self.log("%s 界面纠正[广告弹窗] 关闭按钮点击失败，已改按返回键" % serial)
             else:
-                run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+                self._hi_key(serial, 4)
                 self.log("%s 界面纠正[广告弹窗] 未匹配到关闭按钮，已按返回键" % serial)
         elif state in ("popup", "error", "unknown"):
-            run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+            self._hi_key(serial, 4)
             self.log("%s 界面纠正[%s] 已按返回键重试" % (serial, state))
         elif state in ("home", "other_app"):
             if state == "other_app" and self.var_clean_other.get():
@@ -1942,7 +1948,7 @@ class SwipeMixin:
                 self.log("%s 界面纠正[%s] 正在重新拉起目标应用 %s …" % (serial, state, target))
                 self._launch_app(serial, target)
             else:
-                run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+                self._hi_key(serial, 4)
                 self.log("%s 界面纠正[%s] 无目标应用，已按返回键" % (serial, state))
         time.sleep(2)
         return self._verify_ui_recovered(serial)
@@ -2083,9 +2089,9 @@ class SwipeMixin:
 
     def _sign_in_worker(self, serial):
         self.log("%s 开始自动签到（共 %d 个应用）…" % (serial, len(self.coords["sign"])))
-        run_adb("-s", serial, "shell", "input keyevent 224")  # 唤醒
+        self._hi_key(serial, 224)  # 唤醒
         time.sleep(1)
-        run_adb("-s", serial, "shell", "input keyevent 82")   # 上滑解锁（无密码时有效）
+        self._hi_key(serial, 82)   # 上滑解锁（无密码时有效）
         time.sleep(1)
         for pkg, (px, py) in list(self.coords["sign"].items()):
             if self.stop_event.is_set():
@@ -2100,9 +2106,8 @@ class SwipeMixin:
             time.sleep(6)
             w, h = self.screen_sizes.get(serial) or self._read_screen_size(serial)
             x, y = int(w * px), int(h * py)
-            code, _, err = run_adb("-s", serial, "shell",
-                                   "input tap %d %d" % (x, y), timeout=15)
-            if code == 0:
+            code, _, err = self._hi_tap(serial, x, y)
+            if code:
                 self.log("%s ✅ %s 已点击签到按钮 (%d,%d)" % (serial, name, x, y))
             else:
                 self.log("%s ❌ %s 点击失败: %s" % (serial, name, err))
@@ -2242,7 +2247,7 @@ class SwipeMixin:
             self.btn_stop.config(state="disabled")
 
     def _swipe(self, serial, direction="up"):
-        """上滑=看下一个；下滑=回看上一个"""
+        """上滑=看下一个；下滑=回看上一个（人类化：贝塞尔弧线 + 起终点偏移 + 变速采样）"""
         w, h = self.screen_sizes.get(serial, (1080, 2400))
         cx = w // 2 + random.randint(-int(w * 0.05), int(w * 0.05))
         if direction == "up":
@@ -2250,11 +2255,9 @@ class SwipeMixin:
         else:
             y1, y2 = int(h * 0.25), int(h * 0.75)
         dur = random.randint(180, 420)
-        code, _, err = run_adb("-s", serial, "shell",
-                               "input swipe %d %d %d %d %d" % (cx, y1, cx, y2, dur),
-                               timeout=20)
-        if code != 0:
-            self.log("%s 滑动失败: %s" % (serial, err or ("返回码 %d" % code)))
+        ok, err = self._hi_swipe_points(serial, cx, y1, cx, y2, dur)
+        if not ok:
+            self.log("%s 滑动失败: %s" % (serial, err or "未知错误"))
             return False
         return True
 
@@ -2276,12 +2279,12 @@ class SwipeMixin:
             return
         w, h = self.screen_sizes.get(serial, (1080, 2400))
         x, y = int(w * coord[0]), int(h * coord[1])
-        code, _, _ = run_adb("-s", serial, "shell", "input tap %d %d" % (x, y), timeout=15)
-        if code == 0:
+        code, _, _ = self._hi_tap(serial, x, y)
+        if code:
             self.log("%s 🎁 已点击宝箱 (%d,%d)" % (serial, x, y))
             # 宝箱弹窗可能挡住视频，2 秒后按返回关掉再继续
             time.sleep(2)
-            run_adb("-s", serial, "shell", "input keyevent 4", timeout=15)
+            self._hi_key(serial, 4)
 
     def _swipe_loop(self, serial, tmin, tmax):
         self._read_screen_size(serial)

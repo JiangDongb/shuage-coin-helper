@@ -58,7 +58,7 @@ UI_FORCE_RESTART_LIMIT = 2
 
 SWIPE_FAIL_SPEAK_THRESHOLD = 5
 
-APP_VERSION = "V1.0.2.5"  # 任何修改/升级都必须递增此版本号（爽哥规则）
+APP_VERSION = "V1.0.3.0"  # 任何修改/升级都必须递增此版本号（爽哥规则）
 
 APP_UPDATE_URL = "https://sgzs.xn--yrv04v.com/update.txt"          # 检查更新，格式: 版本号 或 版本号|下载链接
 
